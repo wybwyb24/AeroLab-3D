@@ -180,6 +180,8 @@ addLayersControls {{ relativeSizes true; layers {{}} expansionRatio 1.2; finalLa
  maxFaceThicknessRatio 0.5; maxThicknessToMedialRatio 0.3; minMedialAxisAngle 90; nBufferCellsNoExtrude 0; nLayerIter 50; }}
 meshQualityControls {{
  #includeEtc "caseDicts/mesh/generation/meshQualityDict.cfg"
+ // Apply the final skewness criterion while snapping the boundary as well.
+ maxBoundarySkewness 4;
 }}
 mergeTolerance 1e-6;
 """,

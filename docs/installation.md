@@ -64,6 +64,8 @@ docker compose ps
 
 在 `sh` 环境下，`pnpm cfd:up` 是项目提供的启动入口。已有项目专用 Colima 环境的 macOS 用户也可以使用这条命令。普通 Docker 安装直接使用上面那组 Compose 命令即可。
 
+**升级已有安装。** 等正在计算的作业完成，在仓库根目录更新源码并执行 `pnpm install --frozen-lockfile`。再次运行 `docker compose up -d --build --wait` 或原先使用的 `pnpm cfd:up`，让网关加载新版诊断代码。沿用同一 Docker context 和 `aerolab-cases` 卷即可查阅历史记录。开发前端使用 `pnpm dev` 启动，使用构建预览时先重新运行 `pnpm build`。
+
 **连通性检查。** 用浏览器打开[后端健康检查](http://127.0.0.1:8042/api/v1/health)。应返回含 `"engine":"openfoam"`、`"release":"v1912"` 和 `"ready":true` 的 JSON。再打开[通过前端访问的同一接口](http://127.0.0.1:5173/api/v1/health)，应看到相同内容。如果前端使用了其他端口，请在第二个地址替换 5173。
 
 | 入口 | 用途 |
@@ -89,10 +91,16 @@ Compose 启动后可以关闭终端 B，容器仍在后台运行。单独部署 
 
 Docker 命名卷 `aerolab-cases` 挂载在 `/data`。数据库 `jobs.sqlite` 保存状态和事件。每个作业的目录 `/data/JOB_ID/` 包含输入 `surface.stl`、`input.json`、原生算例、`log.*` 和成功导出的 `fields.json.gz`。浏览器快照另存于前端来源的 localStorage。清除网站数据会同时清除该来源的快照，Docker 卷中的算例有独立生命周期。
 
-核查一项已完成的作业时，将命令中的 `JOB_ID` 替换为实际 ID。校验脚本对照保存的输入哈希、连续事件序号、原生气动系数和最终压力场，再输出单元数、迭代数、壁面三角形数、流线数和 Cp 范围。
+核查一项「结果就绪」的作业时，将命令中的 `JOB_ID` 替换为实际 ID。校验脚本对照保存的输入哈希、连续事件序号、原生气动系数和最终压力场，再输出单元数、迭代数、壁面三角形数、流线数和 Cp 范围。
 
 ```sh
 docker compose exec -T openfoam python3 verify_case.py JOB_ID
+```
+
+若作业在生成最终场之前失败，先在「查看诊断依据」取得完整 ID 和日志文件名。下面以 `checkMesh` 为例，替换命令中的 `JOB_ID` 后查看该作业的原始日志。其他阶段使用报告给出的相应文件名。
+
+```sh
+docker compose exec -T openfoam tail -n 80 /data/JOB_ID/log.checkMesh
 ```
 
 在 `sh` 环境下也可执行 `pnpm cfd:verify JOB_ID`。查看服务日志和停止后台服务分别使用以下命令。在日志界面按 `Ctrl+C` 即可退出日志跟踪。
@@ -124,14 +132,20 @@ docker compose stop
 pnpm exec node examples/run-tunnel.ts setup.json --json
 ```
 
+开发者验证诊断修改时，先按第 3 节构建当前源码的镜像，再在同一 Docker context 运行以下命令。临时容器使用独立数据库，覆盖提交拒绝、历史错误回放、面集定位与求解日志数值解析。已有作业的持久化卷无需挂载。
+
+```sh
+docker run --rm --network none -e AEROLAB_DATA=/tmp/aerolab-tests aerolab-openfoam:local python3 -m unittest discover -v
+```
+
 ## 7. 常见故障
 
 | 现象 | 如何定位与处理 |
 | --- | --- |
 | 浏览器提示连接被拒绝 | 查看启动前端的终端。若服务已退出，回到根目录运行 `pnpm dev`，打开终端实际显示的 Local 地址。若提示端口已占用，核对地址或使用 `pnpm dev --port 5174`。端口变化会切换浏览器快照来源。 |
 | 控件可见，车辆视口空白或提示 WebGL 2 | 使用支持 WebGL 2 的浏览器，开启图形硬件加速后重新启动浏览器，并检查显卡驱动。先确认默认「实体」模式能显示模型。 |
-| 前端能打开，点击提交提示后端未连接 | 先检查 8042 的健康接口。它失败时运行 `docker compose ps`、`docker compose logs --tail 100 openfoam`；它正常而 5173 的健康接口失败时，核实当前访问的是本项目的 Vite 服务及其实际端口。 |
+| 工作台提示「作业状态读取失败」或「未能确认提交结果」 | 先检查 8042 的健康接口。它失败时运行 `docker compose ps` 和 `docker compose logs --tail 100 openfoam`。若 8042 正常但前端的健康接口失败，核实 Vite 地址和端口。恢复连接后点可见的「重新读取作业」或刷新页面，核对最近作业后决定是否重新提交。 |
 | `docker info` 失败或无法识别 `--wait` | 启动 Docker 引擎，确认终端连接到正确的 Docker context，并检查 Compose v2 是否支持 `up --wait`。Windows PowerShell 里没有 `sh` 时可直接使用本页的 `docker compose` 命令。 |
 | 选中零风速无法提交，或服务报告马赫数超限 | 设置非零风速。若错误明确提示马赫数超过 0.30，降低来流速度再提交，声速取决于设定的气温。 |
-| 作业长期处于等待、失败或达到上限 | 本机单工作线程按队列顺序计算。展开作业行查看阶段与失败原因。网格错误可检查对应算例的 `log.checkMesh`；求解器错误查看 `log.simpleFoam`。达到上限时先检查曲线，再决定是否增加迭代上限、调整工况或采用其他网格档位。 |
+| 作业排队、失败或达到迭代上限 | 本机单工作线程依次执行排队作业。若显示「作业失败诊断」，按提示核对出错阶段和原始日志。若结果就绪且提示达到迭代上限，先检查残差和载荷曲线，再决定是否增加迭代上限或调整网格。 |
 | 快照或旧作业看似消失 | 快照须使用相同浏览器配置和来源，`localhost` 与 `127.0.0.1` 是不同来源。旧作业需连接到含对应 `aerolab-cases` 卷的 Docker 环境，再通过完整作业 ID 读取。 |

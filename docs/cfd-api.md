@@ -34,7 +34,7 @@ HTTP 根路径为 `/api/v1`，元数据使用 UTF-8 JSON。时间戳使用 UTC R
 
 两个创建操作都使用 `Idempotency-Key`。键的作用域是用户、资源类型和请求哈希。同一键和相同请求返回原资源，同一键和不同请求返回 409。上传同一资源重试时可以重新签发 PUT 地址。已完成的对象只能按相同内容哈希复用。取消与完成竞争时，首先持久化的终态生效。作业提交获得 202 后即可断开浏览器，计算节点继续处理。
 
-服务端错误统一使用 `{ "error": { "code", "message", "retryable", "field"? } }`。400 表示请求结构/范围错误，401 表示认证失效，404 表示资源不存在，409 表示状态、几何工况或幂等键冲突，410 表示游标过期，422 表示几何不合格、代理超域或求解器不支持该工况，503 表示计算服务暂不可用。异步发散和后处理失败写入 `Job.fault` 和错误事件。
+错误响应使用 `{ "error": Fault }`。必需字段为 `code`、`message`、`retryable`，适配器可补充 `field` 和 `diagnostic`。400 表示请求结构/范围错误，401 表示认证失效，404 表示资源不存在，409 表示状态、几何工况或幂等键冲突，410 表示游标过期，422 表示几何不合格、代理超域或求解器不支持该工况，503 表示计算服务暂不可用。异步发散和后处理失败写入 `Job.fault` 和错误事件。
 
 ## 3. 创建算例
 
@@ -111,10 +111,40 @@ A/B 快照包含来源、工况与版本。比较系数前应对齐面积、符�
 | 操作 | 数据 |
 |---|---|
 | GET /api/v1/health | 镜像内求解器和版本 |
-| POST /api/v1/local-jobs | multipart 表单含 `case` JSON 和 `surface` 二进制 STL。必须携带 UUID 格式的 Idempotency-Key；返回 202 和作业 ID。 |
+| POST /api/v1/local-jobs | multipart 表单含 `case` JSON 和 `surface` 二进制 STL，携带 UUID 格式的 `Idempotency-Key`。首次入队返回 202，同一请求按原键重试返回 200 和原作业。 |
 | GET /api/v1/local-jobs/latest | 最近作业的状态，空库返回 null |
 | GET /api/v1/jobs/{id} | 作业阶段、网格单元、当前步、停止原因、输入 SHA-256 |
 | GET /api/v1/jobs/{id}/events?afterSeq=0&limit=512 | 按序分页的真实日志事件。动量、压力和湍流项为初始归一化残差，continuity 为本步最后一次 sum local 连续性误差。 |
 | GET /api/v1/jobs/{id}/fields | gzip 编码 JSON，含作业 ID、几何哈希、提交时的 setup、实际迭代、求解壁面 points、triangles、每三角形 Cp、全范围及每条流线的 x/y/z/速度模四元组 |
 
 提交清单含 `setup`、`quality`、`maxIterations`、`sha256`、`patches`。二进制 STL 的三角形属性 uint16 为分区下标；该约定仅适用于本机导出器。坐标已变换至车辆坐标系，单位为米。车轮清单含世界轮心，转轴沿 +Z。网关校验哈希、三角面计数、坐标、分区与参数匹配后按分区写入 triSurface，再由 snappyHexMesh 提取计算域。达到残差阈值的判定来自 simpleFoam 日志；达到上限时保留最后一步供检查。
+
+### 读取失败诊断
+
+| 时机 | 客户端应读取的内容 |
+| --- | --- |
+| 提交被拒绝 | 检查 HTTP 状态和 `error`。本机网关对输入校验返回 400，可用 `error.field` 定位上传字段，JSON 语法错误在说明中给出行列。队列已满或幂等键冲突返回 409。整个请求体上限为 25 MiB，处理 413 时还应兼容服务器直接返回的纯文本。 |
+| 提交后失去连接 | 保留本次 UUID 和完整请求。重新连接后使用原键和原始内容重试，可取回已被服务接收的作业。变更工况或模型需使用新的键。 |
+| 已入队的作业失败 | `GET /jobs/{id}` 仍返回 200，状态为 `failed`。从 `fault.diagnostic` 或同一作业的错误事件读取详情。旧记录会在读取时用可用状态、终态事件和算例日志补全，已有事件序号保持有效。 |
+
+以下是未发送提交标识时的本机 HTTP 400 响应。可在已启动的服务上用 `curl -i -X POST http://127.0.0.1:8042/api/v1/local-jobs` 验证，该请求会在创建作业前被拒绝。
+
+```json
+{
+  "error": {
+    "code": "INVALID_INPUT",
+    "message": "请求缺少 Idempotency-Key 提交标识。",
+    "retryable": false,
+    "field": "Idempotency-Key",
+    "diagnostic": {
+      "stage": "submission",
+      "title": "提交标识无效",
+      "explanation": "请求缺少 Idempotency-Key 提交标识。",
+      "suggestions": ["在请求头使用一个 UUID 作为 Idempotency-Key。同一请求重试时沿用该标识。"],
+      "evidence": ["请求缺少 Idempotency-Key 提交标识。"]
+    }
+  }
+}
+```
+
+`stage` 标识实际步骤，可为 `submission`、`writeCase`、OpenFOAM 命令名、`postprocessing`、`service` 或 `unknown`。`evidence` 为错误摘录或经面数核对的分区结果，可选的 `logFile` 是算例内的文件名。若旧网关仅提供 `message`，客户端可展示该摘要。有可用迭代样本时仍可显示失败前的曲线。残差缺测用 `null`，零值按零存储；解析到非有限数值或非法格式时，本机求解器记录该步异常。完整数据结构见 [FailureDiagnostic](../packages/contracts/src/cfd.ts)。

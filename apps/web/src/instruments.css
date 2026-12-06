@@ -522,3 +522,29 @@
   .conditions-diff summary svg, .job-expand, .inspector .advanced summary svg { transition: none; }
 }
 .analysis-card .swatch.lime { background: var(--positive); }
+
+.failure-report {
+  margin: 8px 13px 12px;
+  padding: 11px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 28%, var(--line));
+  border-inline-start: 3px solid var(--warning);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--warning) 4%, var(--panel));
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.failure-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; color: var(--muted); font-size: 12px; }
+.failure-meta svg, .failure-meta strong { color: var(--warning); }
+.failure-meta span { border-inline-start: 1px solid var(--line); padding-inline-start: 8px; }
+.failure-report h3 { font-size: 15px; margin: 6px 0 0; }
+.failure-report p { margin: 5px 0; }
+.failure-report h4 { font-size: 12px; margin: 8px 0 1px; }
+.failure-report ol { margin: 0; padding-inline-start: 1.7em; list-style: decimal; }
+.failure-report li::marker { color: var(--muted); font-family: var(--mono); }
+.failure-evidence { margin-top: 8px; border-top: 1px solid var(--line); }
+.failure-report .failure-evidence > summary { display: list-item; list-style: revert; padding: 6px 0; color: var(--cyan); width: fit-content; }
+.failure-evidence > div { color: var(--muted); font-size: 12px; }
+.failure-evidence code { color: var(--text); }
+.failure-evidence pre { margin: 6px 0 0; padding: 8px; color: var(--text); background: var(--base); font: 12px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import { ChevronDown, Radio } from 'lucide-react'
 import { CfdClient, decodeEvent } from '../../../../packages/contracts/src/cfdClient.ts'
-import type { IterationSample, Job, JobPhase } from '../../../../packages/contracts/src/cfd.ts'
+import type { Fault, IterationSample, Job, JobPhase } from '../../../../packages/contracts/src/cfd.ts'
+import { FailureReport, requestFailure } from '../cfd/FailureReport'
+import { checkJob, checkIteration, withFailureEvent } from '../cfd/jobRecords'
 import { IterationChart } from './Charts'
 
 const phases: Record<JobPhase, string> = {
@@ -19,10 +21,14 @@ export default function SolverMonitor() {
   const [endpoint, setEndpoint] = useState(String(import.meta.env.VITE_CFD_API_URL ?? '/api/v1')),
     [id, setId] = useState('')
   const [connection, setConnection] = useState<{ endpoint: string; id: string } | null>(null)
-  const [state, setState] = useState<{ job: Job | null; samples: IterationSample[]; error: string }>({
+  const [state, setState] = useState<{
+    job: Job | null
+    samples: IterationSample[]
+    error: ReturnType<typeof requestFailure> | null
+  }>({
     job: null,
     samples: [],
-    error: '',
+    error: null,
   })
   const [kind, setKind] = useState<'residual' | 'forces'>('residual')
   useEffect(() => {
@@ -34,46 +40,23 @@ export default function SolverMonitor() {
     let timer = 0,
       cursor = 0,
       history: IterationSample[] = []
+    let eventFault: Fault | undefined
     async function poll() {
       try {
         const job = await client.job(id, signal)
-        if (
-          job.id !== id ||
-          !Object.hasOwn(phases, job.phase) ||
-          typeof job.solver !== 'string' ||
-          !Number.isSafeInteger(job.latestSeq) ||
-          job.latestSeq < cursor ||
-          !(
-            job.progress === null ||
-            (Number.isFinite(job.progress) && job.progress >= 0 && job.progress <= 1)
-          )
-        )
-          throw new Error('网关返回了无效的作业状态。')
+        checkJob(job, id, cursor)
+        if (signal.aborted) return
+        if (job.phase === 'failed') setState((old) => ({ ...old, job }))
         while (cursor < job.latestSeq) {
           const page = await client.events(job.id, cursor, 512, signal)
           const before = cursor
           for (const raw of page.items) {
             const e = decodeEvent(JSON.stringify(raw), job.id, cursor)
             if (!e) continue
+            if (e.type === 'error') eventFault = e.fault
             if (e.type === 'iteration') {
               const sample = e.sample
-              const residuals = sample?.residuals
-              if (
-                !sample ||
-                !Number.isSafeInteger(sample.iteration) ||
-                sample.iteration < 0 ||
-                !residuals ||
-                typeof sample.normalization !== 'string' ||
-                ![sample.clDown, sample.cd].every((v) => v === null || Number.isFinite(v)) ||
-                ![
-                  residuals.momentumX,
-                  residuals.momentumY,
-                  residuals.momentumZ,
-                  residuals.continuity,
-                ].every((v) => v === null || (Number.isFinite(v) && v >= 0))
-              ) {
-                throw new Error('网关返回了无效的迭代数据。')
-              }
+              checkIteration(sample)
               history.push(sample)
             }
             cursor = e.seq
@@ -82,19 +65,17 @@ export default function SolverMonitor() {
           if (cursor === before) throw new Error('作业事件记录存在缺口。')
         }
         if (signal.aborted) return
-        setState({ job, samples: [...history], error: job.fault?.message ?? '' })
+        setState({
+          job: withFailureEvent(job, eventFault),
+          samples: [...history], error: null,
+        })
         if (!['failed', 'succeeded', 'cancelled'].includes(job.phase))
           timer = window.setTimeout(poll, 1500)
       } catch (err) {
         if (!signal.aborted)
           setState((old) => ({
             ...old,
-            error:
-              err instanceof SyntaxError
-                ? '地址未返回 CFD API 数据，请检查网关地址。'
-                : err instanceof Error
-                  ? err.message
-                  : '网关连接失败。',
+            error: requestFailure('monitor', err instanceof SyntaxError ? new Error('地址未返回 CFD API 数据。') : err),
           }))
       }
     }
@@ -121,7 +102,7 @@ export default function SolverMonitor() {
         className="monitor-form"
         onSubmit={(e) => {
           e.preventDefault()
-          setState({ job: null, samples: [], error: '' })
+          setState({ job: null, samples: [], error: null })
           setConnection({ endpoint: endpoint.trim(), id: id.trim() })
         }}
       >
@@ -147,18 +128,14 @@ export default function SolverMonitor() {
             className="small-action"
             onClick={() => {
               setConnection(null)
-              setState({ job: null, samples: [], error: '' })
+              setState({ job: null, samples: [], error: null })
             }}
           >
             断开监控
           </button>
         )}
       </form>
-      {state.error && (
-        <p className="warn panel-note" role="alert">
-          {state.error}
-        </p>
-      )}
+      {state.error && <FailureReport {...state.error} jobId={connection?.id} />}
       {state.job ? (
         <>
           <div className="chart-caption">
@@ -178,6 +155,9 @@ export default function SolverMonitor() {
               </div>
             )}
           </div>
+          {state.job.phase === 'failed' && (
+            <FailureReport key={state.job.id} context="job" jobId={state.job.id} fault={state.job.fault} />
+          )}
           {last ? (
             <>
               <IterationChart samples={state.samples} kind={kind} />

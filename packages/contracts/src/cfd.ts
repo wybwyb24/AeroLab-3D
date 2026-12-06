@@ -125,6 +125,15 @@ export interface CreateJob {
   solver: SolverSpec
   requestedFields: Array<'Cp' | 'U' | 'pGauge'>
 }
+/** Engine-specific stage identifier, user-facing guidance and excerpts from this request or job. */
+export interface FailureDiagnostic {
+  stage: string
+  title: string
+  explanation: string
+  suggestions: string[]
+  evidence: string[]
+  logFile?: string
+}
 export interface Fault {
   code: 'INVALID_INPUT' | 'GEOMETRY_INVALID' | 'GEOMETRY_MISMATCH' | 'UNSUPPORTED_CASE' |
     'SOLVER_UNAVAILABLE' | 'DIVERGED' | 'OUT_OF_DOMAIN' | 'INVALID_STATE' | 'NOT_FOUND' |
@@ -132,6 +141,7 @@ export interface Fault {
   message: string
   retryable: boolean
   field?: string
+  diagnostic?: FailureDiagnostic
 }
 export type JobPhase = 'queued' | 'meshing' | 'solving' | 'inferring' | 'postprocessing' |
   'succeeded' | 'failed' | 'cancelling' | 'cancelled'

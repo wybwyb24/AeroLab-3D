@@ -1,17 +1,33 @@
-import math
 import os
 import re
 import subprocess
+from contextlib import contextmanager
 
 from case import write_case
+from diagnostics import solver_observation
 from fields import export_fields
 
-NUM = r"[-+\d.eE]+"
+
+class StepFailure(Exception):
+    def __init__(self, stage, message, exit_code=None):
+        super().__init__(message)
+        self.stage = stage
+        self.exit_code = exit_code
+
+
+@contextmanager
+def step(stage):
+    try:
+        yield
+    except StepFailure:
+        raise
+    except Exception as error:
+        raise StepFailure(stage, str(error)) from error
 
 
 def command(root, args, observe=lambda line: None):
     last = []
-    with (root / ("log." + args[0])).open("w") as log:
+    with step(args[0]), (root / ("log." + args[0])).open("w") as log:
         with subprocess.Popen(
             ["stdbuf", "-oL", "-eL", *args],
             cwd=root,
@@ -32,13 +48,35 @@ def command(root, args, observe=lambda line: None):
                 proc.kill()
                 raise
         if proc.returncode:
-            raise RuntimeError(
+            raise StepFailure(
+                args[0],
                 args[0]
                 + " 退出 "
                 + str(proc.returncode)
                 + " · "
-                + " ".join(last)[:1400]
+                + " ".join(last)[:1400],
+                proc.returncode,
             )
+
+
+def checked_cells(root):
+    valid = False
+    cells = None
+    details = []
+    with (root / "log.checkMesh").open(errors="replace") as log:
+        for line in log:
+            if "Mesh OK." in line:
+                valid = True
+            if ("***" in line or "Failed" in line) and len(details) < 12:
+                details.append(line.strip()[:360])
+            match = re.match(r"\s*cells:\s+(\d+)", line)
+            if match:
+                cells = int(match[1])
+    if not valid:
+        raise ValueError("checkMesh 未通过 · " + " ".join(details)[:720])
+    if cells is None:
+        raise ValueError("checkMesh 未报告网格单元数")
+    return cells
 
 
 def solve(root, job_id, m, update):
@@ -52,7 +90,8 @@ def solve(root, job_id, m, update):
         )
 
     phase("meshing", "导出装配分区，生成背景网格", 0.02)
-    write_case(root, m)
+    with step("writeCase"):
+        write_case(root, m)
     command(root, ["blockMesh"])
     phase("meshing", "snappyHexMesh · 表面细化", 0.09)
     stages = {
@@ -69,17 +108,11 @@ def solve(root, job_id, m, update):
     command(root, ["snappyHexMesh", "-overwrite"], mesh_log)
     phase("meshing", "checkMesh · 检查网格拓扑与质量", 0.34)
     command(root, ["checkMesh"])
-    checks = (root / "log.checkMesh").read_text()
-    if "Mesh OK." not in checks:
-        raise ValueError(
-            "checkMesh 未通过 · "
-            + " ".join(
-                l.strip() for l in checks.splitlines() if "***" in l or "Failed" in l
-            )[:720]
-        )
-    cells = int(re.search(r"\bcells:\s+(\d+)", checks).group(1))
-    phase("solving", "simpleFoam · 稳态不可压缩 RANS / k–ω SST", 0.4, cells=cells)
+    with step("checkMesh"):
+        cells = checked_cells(root)
+    phase("solving", "potentialFoam · 初始化速度场", 0.4, cells=cells)
     command(root, ["potentialFoam", "-initialiseUBCs", "-noFunctionObjects"])
+    phase("solving", "simpleFoam · 稳态不可压缩 RANS / k–ω SST", 0.4, cells=cells)
     iteration = 0
     converged = False
     residuals = {}
@@ -123,29 +156,21 @@ def solve(root, job_id, m, update):
             iteration = int(clock[1])
             residuals.clear()
             coeffs.clear()
-        momentum = re.search(
-            r"Solving for U([xyz]), Initial residual = (" + NUM + ")", line
-        )
-        if momentum:
-            residuals["momentum" + momentum[1].upper()] = float(momentum[2])
-        scalar = re.search(
-            r"Solving for (p|k|omega), Initial residual = (" + NUM + ")", line
-        )
-        if scalar:
-            residuals.setdefault(scalar[1], float(scalar[2]))
-        continuity = re.search(r"continuity errors : sum local = (" + NUM + ")", line)
-        if continuity:
-            residuals["continuity"] = float(continuity[1])
-        coeff = re.match(r"(Cl|Cd)\s*[:=]\s*(" + NUM + ")", line)
-        if coeff:
-            coeffs[coeff[1]] = float(coeff[2])
+        try:
+            observation = solver_observation(line)
+        except ValueError as error:
+            step_name = f"第 {iteration} 步" if iteration else "迭代开始前"
+            raise ValueError(f"simpleFoam {step_name}求解日志数值异常：{error}\n{line[:480]}") from error
+        if observation:
+            key, value = observation
+            if key in ("Cl", "Cd"):
+                coeffs[key] = value
+            elif key in ("p", "k", "omega"):
+                residuals.setdefault(key, value)
+            else:
+                residuals[key] = value
         if "solution converged" in line.lower():
             converged = True
-        if any(
-            not math.isfinite(x) or abs(x) > 1e9
-            for x in [*residuals.values(), *coeffs.values()]
-        ):
-            raise ValueError("simpleFoam 数值发散")
 
     command(root, ["simpleFoam"], solver_log)
     sample()
@@ -154,9 +179,10 @@ def solve(root, job_id, m, update):
         or not (root / str(iteration) / "p").exists()
         or not (root / str(iteration) / "U").exists()
     ):
-        raise ValueError("未生成最终迭代的 p / U 场")
+        raise StepFailure("simpleFoam", "未生成最终迭代的 p / U 场")
     phase("postprocessing", "提取壁面 Cp，从最终速度场积分流线", 0.95)
-    faces, lines = export_fields(root, job_id, m, iteration)
+    with step("postprocessing"):
+        faces, lines = export_fields(root, job_id, m, iteration)
     stop = "满足 SIMPLE 残差阈值" if converged else "达到迭代上限，未收敛"
     phase(
         "succeeded",

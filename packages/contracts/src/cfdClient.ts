@@ -7,7 +7,7 @@ export class CfdError extends Error {
   readonly status: number
   readonly fault: Fault
   constructor(status: number, fault: Fault) {
-    super(fault.message)
+    super(typeof fault?.message === 'string' && fault.message.trim() ? fault.message : `Gateway HTTP ${status}`)
     this.name = 'CfdError'
     this.status = status
     this.fault = fault
